@@ -1,0 +1,1405 @@
+from __future__ import annotations
+
+import ipaddress
+import json
+import math as _math
+import operator as _operator
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone as _timezone
+
+import random
+import string
+import uuid
+import base64
+import hashlib
+import requests
+import re
+
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from core.db.models import Agent, AgentTool, Tool
+from core.security.api_keys import decrypt_api_key, encrypt_api_key
+from core.services import web_search as web_search_service
+from core.services.industry_data import (
+    INDUSTRY_NEWS,
+    MARKET_SIZING,
+    REGULATORY_DATA,
+    TECH_ROADMAPS,
+    VALUE_CHAINS,
+    match_company,
+    match_industry,
+)
+
+
+MAX_RESPONSE_BYTES = 1024 * 1024
+TOOL_TYPES = {"builtin", "builtin_search", "http"}
+HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+AUTH_TYPES = {"none", "bearer", "header", "query"}
+CLOUD_METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal"}
+
+# ── Built-in tool implementations ───────────────────────────────────
+
+_BUILTIN_OPS = {
+    "+": _operator.add, "-": _operator.sub, "*": _operator.mul, "/": _operator.truediv,
+    "**": _operator.pow, "%": _operator.mod, "//": _operator.floordiv,
+}
+_BUILTIN_FUNCS = {
+    "abs": abs, "round": round, "min": min, "max": max, "sum": sum,
+    "int": int, "float": float, "pow": _operator.pow,
+    "sqrt": _math.sqrt, "log": _math.log, "log10": _math.log10,
+    "sin": _math.sin, "cos": _math.cos, "tan": _math.tan,
+    "pi": _math.pi, "e": _math.e,
+}
+
+BUILTIN_TOOLS: dict[str, dict] = {
+    "current_time": {
+        "description": "获取当前日期和时间，支持折算全球时区。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "timezone": {"type": "string", "description": "时区名称，例如 Asia/Shanghai、America/New_York。"}
+            },
+            "required": [],
+        },
+        "execute": lambda ctx: _exec_current_time(ctx),
+    },
+    "calculator": {
+        "description": "安全计算数学表达式。支持 + - * / ** % // 和常用函数 abs/round/min/max/sqrt/sin/cos/tan/log。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "expression": {"type": "string", "description": "计算表达式，例如 'sqrt(144) * 3'"}
+            },
+            "required": ["expression"],
+        },
+        "execute": lambda ctx: _exec_calculator(ctx),
+    },
+    "web_reader": {
+        "description": "输入网页 URL，抓取网页主体正文内容并过滤广告杂讯。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "待深度阅读解析的网页 URL 完整地址。"}
+            },
+            "required": ["url"],
+        },
+        "execute": lambda ctx: _exec_web_reader(ctx),
+    },
+    "wikipedia": {
+        "description": "百度/Google之外的知识补充，免 Key 搜索维基百科返回高价值百科摘要条目。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "百科条目检索词"},
+                "lang": {"type": "string", "description": "语言，默认 zh"}
+            },
+            "required": ["query"],
+        },
+        "execute": lambda ctx: _exec_wikipedia(ctx),
+    },
+    "industry_news": {
+        "description": "搜索指定行业的实时新闻和最新动态，支持按行业分类筛选（如半导体、新能源汽车、人工智能、医药、新能源等）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "industry": {"type": "string", "description": "行业名称，例如 半导体、新能源汽车、人工智能、医药、新能源、消费电子"},
+                "top_n": {"type": "integer", "description": "返回新闻条数，默认5"}
+            },
+            "required": ["industry"],
+        },
+        "execute": lambda ctx: _exec_industry_news(ctx),
+    },
+    "company_background": {
+        "description": "查询指定公司的基本信息，包括成立时间、总部、主营业务、市场规模、竞争对手等。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "company": {"type": "string", "description": "公司全称或简称"}
+            },
+            "required": ["company"],
+        },
+        "execute": lambda ctx: _exec_company_background(ctx),
+    },
+    "swot_analysis": {
+        "description": "对指定企业或行业进行 SWOT 分析，输出优势(Strengths)、劣势(Weaknesses)、机会(Opportunities)、威胁(Threats)。需要输入企业/行业名称和简要背景。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "待分析的目标企业或行业名称"},
+                "context": {"type": "string", "description": "背景信息和已知数据，越详细分析越准确"}
+            },
+            "required": ["target", "context"],
+        },
+        "execute": lambda ctx: _exec_swot_analysis(ctx),
+    },
+    "pestel_analysis": {
+        "description": "对指定行业进行 PESTEL 宏观环境分析：政治(Political)、经济(Economic)、社会(Social)、技术(Technological)、环境(Environmental)、法律(Legal)六大维度。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "industry": {"type": "string", "description": "待分析的行业名称"},
+                "region": {"type": "string", "description": "区域范围，如 中国、全球、东南亚"}
+            },
+            "required": ["industry"],
+        },
+        "execute": lambda ctx: _exec_pestel_analysis(ctx),
+    },
+    "porter_five_forces": {
+        "description": "对指定行业进行波特五力分析：供应商议价能力、购买者议价能力、新进入者威胁、替代品威胁、行业内竞争强度。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "industry": {"type": "string", "description": "待分析的行业名称"},
+                "context": {"type": "string", "description": "行业背景和数据"}
+            },
+            "required": ["industry"],
+        },
+        "execute": lambda ctx: _exec_porter_five_forces(ctx),
+    },
+    "market_sizing": {
+        "description": "估算或获取指定行业的市场规模、增速、渗透率等关键指标数据。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "industry": {"type": "string", "description": "目标行业名称"},
+                "segment": {"type": "string", "description": "细分领域（可选），如 芯片设计、动力电池、创新药"},
+                "year": {"type": "integer", "description": "数据年份，默认当前年份"}
+            },
+            "required": ["industry"],
+        },
+        "execute": lambda ctx: _exec_market_sizing(ctx),
+    },
+    "value_chain_analysis": {
+        "description": "对指定行业进行价值链分析，识别上下游关键环节、价值分布和利润池分布。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "industry": {"type": "string", "description": "待分析的行业名称"},
+                "detail_level": {"type": "string", "description": "详细程度：basic(基础) / detailed(详细)"}
+            },
+            "required": ["industry"],
+        },
+        "execute": lambda ctx: _exec_value_chain_analysis(ctx),
+    },
+    "technical_roadmap": {
+        "description": "分析指定行业的技术发展路线图，识别关键技术趋势、迭代方向和颠覆性技术。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "industry": {"type": "string", "description": "目标行业名称"},
+                "horizon": {"type": "string", "description": "时间范围，如 short-term(短期1-2年)、medium-term(中期3-5年)、long-term(长期5-10年)"}
+            },
+            "required": ["industry"],
+        },
+        "execute": lambda ctx: _exec_technical_roadmap(ctx),
+    },
+    "regulatory_analysis": {
+        "description": "查询和分析指定行业的政策法规环境，包括最新政策动向、监管趋势和合规要求。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "industry": {"type": "string", "description": "目标行业名称"},
+                "region": {"type": "string", "description": "区域，如 中国、美国、欧盟"}
+            },
+            "required": ["industry"],
+        },
+        "execute": lambda ctx: _exec_regulatory_analysis(ctx),
+    },
+    "supply_chain_mapping": {
+        "description": "对指定行业进行供应链映射分析，识别关键供应商、地缘风险点和供应链脆弱环节。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "industry": {"type": "string", "description": "目标行业名称"},
+                "focus_area": {"type": "string", "description": "关注重点，如 关键原材料、核心零部件、地缘风险"}
+            },
+            "required": ["industry"],
+        },
+        "execute": lambda ctx: _exec_supply_chain_mapping(ctx),
+    },
+    "competitive_landscape": {
+        "description": "分析指定行业的竞争格局，包括主要参与者、市场份额、竞争策略和差异化优势。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "industry": {"type": "string", "description": "目标行业名称"},
+                "segment": {"type": "string", "description": "细分领域（可选）"}
+            },
+            "required": ["industry"],
+        },
+        "execute": lambda ctx: _exec_competitive_landscape(ctx),
+    },
+}
+
+
+def tool_payload(tool: Tool) -> dict:
+    return {
+        "id": tool.id,
+        "type": tool.type,
+        "name": tool.name,
+        "label": tool.label,
+        "description": tool.description,
+        "enabled": tool.enabled,
+        "method": tool.method,
+        "url": tool.url,
+        "headers_schema": tool.headers_schema or {},
+        "query_schema": tool.query_schema or {},
+        "body_schema": tool.body_schema or {},
+        "auth": {
+            "type": tool.auth_type,
+            "header_name": tool.auth_header_name or None,
+            "query_name": tool.auth_query_name or None,
+            "has_secret": bool(tool.encrypted_secret),
+        },
+        "response_path": tool.response_path,
+        "timeout_seconds": tool.timeout_seconds,
+        "search_options": tool.search_options or {},
+        "created_by": tool.user_id,
+        "created_at": tool.created_at.isoformat() if tool.created_at else None,
+        "updated_at": tool.updated_at.isoformat() if tool.updated_at else None,
+    }
+
+
+def list_available_tools(db: Session, *, workspace_id: int, user_id: int) -> list[Tool]:
+    return (
+        db.query(Tool)
+        .filter(
+            or_(Tool.workspace_id.is_(None), Tool.workspace_id == workspace_id),
+            or_(Tool.user_id.is_(None), Tool.user_id == user_id),
+        )
+        .order_by(Tool.id.asc())
+        .all()
+    )
+
+
+def get_accessible_tool(db: Session, *, workspace_id: int, user_id: int, tool_id: int) -> Tool | None:
+    return (
+        db.query(Tool)
+        .filter(
+            Tool.id == tool_id,
+            or_(Tool.workspace_id.is_(None), Tool.workspace_id == workspace_id),
+            or_(Tool.user_id.is_(None), Tool.user_id == user_id),
+        )
+        .first()
+    )
+
+
+def create_tool(db: Session, *, workspace_id: int, user_id: int, payload: dict) -> Tool:
+    data = _tool_fields(payload)
+    if _tool_name_exists(db, workspace_id=workspace_id, user_id=user_id, name=data["name"]):
+        raise ValueError("Tool name already exists")
+    secret = data.pop("secret", None)
+    tool = Tool(workspace_id=workspace_id, user_id=user_id, encrypted_secret=encrypt_api_key(secret) if secret else "", **data)
+    db.add(tool)
+    db.commit()
+    db.refresh(tool)
+    return tool
+
+
+def update_tool(db: Session, *, tool: Tool, payload: dict) -> Tool:
+    if tool.user_id is None:
+        raise ValueError("Built-in tools cannot be modified")
+    data = _tool_fields(payload, partial=True, existing=tool)
+    if "name" in data and data["name"] != tool.name and _tool_name_exists(db, workspace_id=tool.workspace_id, user_id=tool.user_id, name=data["name"]):
+        raise ValueError("Tool name already exists")
+    secret = data.pop("secret", None)
+    clear_secret = bool(data.pop("clear_secret", False))
+    for key, value in data.items():
+        setattr(tool, key, value)
+    if clear_secret:
+        tool.encrypted_secret = ""
+    elif secret is not None:
+        tool.encrypted_secret = encrypt_api_key(secret)
+    db.commit()
+    db.refresh(tool)
+    return tool
+
+
+def delete_tool(db: Session, *, tool: Tool) -> None:
+    if tool.user_id is None:
+        raise ValueError("Built-in tools cannot be deleted")
+    if db.query(AgentTool.id).filter(AgentTool.tool_id == tool.id).first():
+        raise ValueError("Tool is in use")
+    db.delete(tool)
+    db.commit()
+
+
+def validate_tool_ids(db: Session, *, workspace_id: int, user_id: int, tool_ids: list[int]) -> None:
+    for tool_id in tool_ids:
+        tool = get_accessible_tool(db, workspace_id=workspace_id, user_id=user_id, tool_id=tool_id)
+        if not tool or not tool.enabled:
+            raise ValueError("Tool is not available")
+
+
+def test_tool(tool: Tool, *, input_data: dict | None = None, body=None) -> dict:
+    started = time.monotonic()
+    try:
+        output = execute_tool(tool, {"input": input_data or {}, "body": body})
+        return {
+            "ok": True,
+            "tool_id": tool.id,
+            "tool_type": tool.type,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "status_code": output.get("status_code"),
+            "content_type": output.get("content_type"),
+            "result_preview": output.get("result_preview", ""),
+            "result_json": output.get("result_json"),
+        }
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "tool_id": tool.id,
+            "tool_type": tool.type,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "error_code": _error_code(str(exc)),
+            "message": str(exc),
+        }
+
+
+def execute_tool(tool: Tool, context: dict) -> dict:
+    if not tool.enabled:
+        raise ValueError("Tool is disabled")
+    if tool.type == "builtin":
+        return _execute_builtin_tool(tool, context)
+    if tool.type == "builtin_search":
+        return _execute_builtin_search(tool, context)
+    if tool.type == "http":
+        return _execute_http_tool(tool, context)
+    raise ValueError("Unsupported tool type")
+
+
+def tool_call_event(tool: Tool, result: dict, *, status: str = "success", input_preview: str = "", error_code: str | None = None) -> dict:
+    return {
+        "tool_id": tool.id,
+        "tool_name": tool.name,
+        "tool_type": tool.type,
+        "status": status,
+        "latency_ms": result.get("latency_ms", 0),
+        "input_preview": _preview(input_preview),
+        "result_preview": _preview(result.get("result_preview") or result.get("content") or ""),
+        "error_code": error_code,
+    }
+
+
+def _tool_fields(payload: dict, *, partial: bool = False, existing: Tool | None = None) -> dict:
+    data = {key: value for key, value in payload.items() if value is not None}
+    current_type = existing.type if existing else "http"
+    tool_type = str(data.get("type", current_type)).strip() if ("type" in data or not partial) else current_type
+    if tool_type not in TOOL_TYPES:
+        raise ValueError("Unsupported tool type")
+    if tool_type == "builtin":
+        raise ValueError("Built-in tools can only be managed by the system")
+
+    result: dict = {}
+    if "type" in data or not partial:
+        result["type"] = tool_type
+    for key in ["name", "label", "description"]:
+        if key in data or (not partial and key in {"name", "label"}):
+            value = str(data.get(key, "")).strip()
+            if key in {"name", "label"} and not value:
+                raise ValueError("Invalid tool config")
+            result[key] = value
+    for key in ["headers_schema", "query_schema", "body_schema", "search_options"]:
+        if key in data:
+            result[key] = _dict_value(data[key])
+        elif not partial and key in {"headers_schema", "query_schema", "body_schema", "search_options"}:
+            result[key] = {}
+    if "enabled" in data or not partial:
+        result["enabled"] = bool(data.get("enabled", True))
+
+    if tool_type == "http":
+        method = str(data.get("method", existing.method if existing else "GET")).strip().upper()
+        if method not in HTTP_METHODS:
+            raise ValueError("Unsupported HTTP method")
+        result["method"] = method
+        if "url" in data or not partial:
+            url = str(data.get("url", existing.url if existing else "")).strip()
+            _validate_safe_https_url(url)
+            result["url"] = url
+        auth = _auth_value(data.get("auth")) if "auth" in data else {}
+        auth_type = str(auth.get("type", existing.auth_type if existing else "none")).strip() or "none"
+        if auth_type not in AUTH_TYPES:
+            raise ValueError("Unsupported auth type")
+        result["auth_type"] = auth_type
+        result["auth_header_name"] = str(auth.get("header_name", existing.auth_header_name if existing else "Authorization")).strip() or "Authorization"
+        result["auth_query_name"] = str(auth.get("query_name", existing.auth_query_name if existing else "")).strip()
+        if "secret" in auth:
+            secret = str(auth.get("secret") or "").strip()
+            if not secret:
+                raise ValueError("Tool secret cannot be empty")
+            result["secret"] = secret
+        if auth.get("clear_secret"):
+            result["clear_secret"] = True
+        result["response_path"] = str(data.get("response_path", existing.response_path if existing else "$")).strip() or "$"
+        timeout = int(data.get("timeout_seconds", existing.timeout_seconds if existing else 10))
+        if timeout < 1 or timeout > 30:
+            raise ValueError("Timeout must be between 1 and 30 seconds")
+        result["timeout_seconds"] = timeout
+    else:
+        result.setdefault("method", "GET")
+        result.setdefault("url", "")
+        result.setdefault("auth_type", "none")
+        result.setdefault("auth_header_name", "Authorization")
+        result.setdefault("auth_query_name", "")
+        result.setdefault("response_path", "$")
+        result.setdefault("timeout_seconds", 10)
+    return result
+
+
+def _execute_builtin_search(tool: Tool, context: dict) -> dict:
+    query = _search_query(context)
+    top_k = int((tool.search_options or {}).get("top_k") or 3)
+    search_result = web_search_service.search_web(query, top_k=top_k, timeout_seconds=tool.timeout_seconds)
+    items = search_result["items"]
+    preview = json.dumps(items, ensure_ascii=False)
+    return {
+        "tool": tool.name,
+        "tool_type": "builtin_search",
+        "content": preview,
+        "status_code": 200,
+        "content_type": "application/json",
+        "latency_ms": search_result.get("latency_ms", 0),
+        "result_preview": _preview(preview),
+        "result_json": {"query": search_result["query"], "provider": search_result["provider"], "items": items},
+    }
+
+
+def _execute_builtin_tool(tool: Tool, context: dict) -> dict:
+    impl = BUILTIN_TOOLS.get(tool.name)
+    if not impl:
+        raise ValueError(f"Built-in tool '{tool.name}' is not available")
+    input_data = context.get("input")
+    if isinstance(input_data, dict):
+        return impl["execute"](input_data) | {"tool": tool.name, "tool_type": "builtin", "status_code": 200, "content_type": "application/json"}
+    return impl["execute"]({}) | {"tool": tool.name, "tool_type": "builtin", "status_code": 200, "content_type": "application/json"}
+
+
+def _exec_current_time(args: dict) -> dict:
+    tz_name = str(args.get("timezone") or "").strip()
+    now = datetime.now(_timezone.utc)
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo(tz_name))
+        except Exception:
+            return {
+                "content": json.dumps({"error": f"Unknown timezone: {tz_name}", "utc": now.isoformat()}, ensure_ascii=False),
+                "result_preview": f"Unknown timezone: {tz_name}",
+            }
+    formatted = now.strftime("%Y-%m-%d %H:%M:%S %Z")
+    payload = {
+        "datetime": now.isoformat(),
+        "formatted": formatted,
+        "timezone": tz_name or "UTC",
+        "weekday": now.strftime("%A"),
+        "timestamp": int(now.timestamp()),
+    }
+    text = json.dumps(payload, ensure_ascii=False)
+    return {"content": text, "result_preview": formatted}
+
+
+import ast
+
+class SafeEvalVisitor(ast.NodeVisitor):
+    def __init__(self, allowed_funcs, allowed_ops):
+        self.allowed_funcs = allowed_funcs
+        self.allowed_ops = allowed_ops
+
+    def visit_Expression(self, node):
+        return self.visit(node.body)
+
+    def visit_BinOp(self, node):
+        left = self.visit(node.left)
+        right = self.visit(node.right)
+        op_type = type(node.op)
+        if op_type not in self.allowed_ops:
+            raise ValueError(f"Operator {op_type.__name__} is not allowed")
+        return self.allowed_ops[op_type](left, right)
+
+    def visit_UnaryOp(self, node):
+        operand = self.visit(node.operand)
+        op_type = type(node.op)
+        if op_type not in self.allowed_ops:
+            raise ValueError(f"Operator {op_type.__name__} is not allowed")
+        return self.allowed_ops[op_type](operand)
+
+    def visit_Constant(self, node):
+        if not isinstance(node.value, (int, float)):
+            raise ValueError("Only numeric constants are allowed")
+        return node.value
+
+    def visit_Num(self, node):
+        return node.n
+
+    def visit_Call(self, node):
+        if not isinstance(node.func, ast.Name):
+            raise ValueError("Dynamic function calls are blocked")
+        func_name = node.func.id
+        if func_name not in self.allowed_funcs:
+            raise ValueError(f"Function {func_name} is not allowed")
+        args = [self.visit(arg) for arg in node.args]
+        result = self.allowed_funcs[func_name](*args)
+        if not isinstance(result, (int, float)):
+            raise ValueError("Function returned a non-numeric value")
+        return result
+
+    def visit_Name(self, node):
+        if node.id in self.allowed_funcs:
+            val = self.allowed_funcs[node.id]
+            if isinstance(val, (int, float)):
+                return val
+        raise ValueError(f"Variable or Name {node.id} is not supported")
+
+    def generic_visit(self, node):
+        raise ValueError(f"Syntax node {type(node).__name__} is blocked for security")
+
+
+def _exec_calculator(args: dict) -> dict:
+    expr = str(args.get("expression") or "").strip()
+    if not expr:
+        return {"content": json.dumps({"error": "No expression provided"}), "result_preview": "Error: empty expression"}
+    
+    # 替换幂操作符
+    sanitized = expr.replace("^", "**")
+    try:
+        allowed_ops = {
+            ast.Add: lambda a, b: a + b,
+            ast.Sub: lambda a, b: a - b,
+            ast.Mult: lambda a, b: a * b,
+            ast.Div: lambda a, b: a / b,
+            ast.Pow: lambda a, b: a ** b,
+            ast.Mod: lambda a, b: a % b,
+            ast.FloorDiv: lambda a, b: a // b,
+            ast.USub: lambda a: -a,
+            ast.UAdd: lambda a: +a,
+        }
+        visitor = SafeEvalVisitor(_BUILTIN_FUNCS, allowed_ops)
+        tree = ast.parse(sanitized, mode="eval")
+        result = visitor.visit(tree)
+        if not isinstance(result, (int, float)):
+            raise ValueError("Expression evaluated to a non-numeric result")
+    except Exception as exc:
+        return {"content": json.dumps({"error": str(exc)}), "result_preview": f"Error: {exc}"}
+    
+    text = json.dumps({"expression": expr, "result": result}, ensure_ascii=False)
+    return {"content": text, "result_preview": f"{expr} = {result}"}
+
+
+def clean_html(html: str) -> str:
+    # Remove script and style tags
+    html = re.sub(r'<(script|style|nav|footer|header|iframe|noscript)[^>]*>([\s\S]*?)<\/\1>', '', html, flags=re.I)
+    # Remove all HTML tags
+    text = re.sub(r'<[^>]+>', '\n', html)
+    # Decode common HTML entities
+    text = text.replace('&nbsp;', ' ').replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&').replace('&quot;', '"')
+    # Collapse multiple newlines/spaces
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return "\n".join(lines)
+
+
+def _exec_web_reader(args: dict) -> dict:
+    url = str(args.get("url") or "").strip()
+    if not url:
+        return {"content": json.dumps({"error": "URL cannot be empty"}), "result_preview": "Error: Empty URL"}
+    try:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        resp = requests.get(url, headers=headers, timeout=8)
+        if resp.status_code != 200:
+            return {"content": json.dumps({"error": f"Failed to fetch page. HTTP status: {resp.status_code}"}), "result_preview": f"HTTP Error: {resp.status_code}"}
+        
+        content = clean_html(resp.text)
+        # Try to parse title
+        title_match = re.search(r'<title[^>]*>([\s\S]*?)<\/title>', resp.text, re.I)
+        title = title_match.group(1).strip() if title_match else "Unknown Title"
+        
+        payload = {"title": title, "url": url, "content_preview": content[:3000]}
+        return {"content": json.dumps(payload, ensure_ascii=False), "result_preview": f"Read Page OK: {title}"}
+    except Exception as e:
+        return {"content": json.dumps({"error": str(e)}), "result_preview": f"Scrape Error: {str(e)}"}
+
+
+def _exec_wikipedia(args: dict) -> dict:
+    query = str(args.get("query") or "").strip()
+    lang = str(args.get("lang") or "zh").strip().lower()
+    if not query:
+        return {"content": json.dumps({"error": "Query cannot be empty"}), "result_preview": "Error: Empty Query"}
+    try:
+        url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(query)}"
+        resp = requests.get(url, headers={"User-Agent": "LingshuAgent/1.0"}, timeout=6)
+        if resp.status_code == 200:
+            data = resp.json()
+            payload = {
+                "title": data.get("title"),
+                "extract": data.get("extract"),
+                "description": data.get("description"),
+                "content_urls": data.get("content_urls", {}).get("desktop", {}).get("page")
+            }
+            return {"content": json.dumps(payload, ensure_ascii=False), "result_preview": data.get("extract", "")[:120]}
+        return {"content": json.dumps({"error": "Wiki entry not found"}), "result_preview": "No results"}
+    except Exception as e:
+        return {"content": json.dumps({"error": str(e)}), "result_preview": f"Wiki Error: {str(e)}"}
+
+
+def _exec_arxiv_search(args: dict) -> dict:
+    query = str(args.get("query") or "").strip()
+    max_results = int(args.get("max_results") or 3)
+    if not query:
+        return {"content": json.dumps({"error": "Query cannot be empty"}), "result_preview": "Error: Empty Query"}
+    try:
+        url = f"http://export.arxiv.org/api/query?search_query=all:{urllib.parse.quote(query)}&max_results={max_results}"
+        resp = requests.get(url, timeout=8)
+        
+        # Parse XML results using simple regex matching to avoid bs4 xml dependencies
+        xml_text = resp.text
+        entries = []
+        entry_blocks = re.findall(r'<entry>([\s\S]*?)<\/entry>', xml_text)
+        for block in entry_blocks[:max_results]:
+            title_match = re.search(r'<title>([\s\S]*?)<\/title>', block)
+            summary_match = re.search(r'<summary>([\s\S]*?)<\/summary>', block)
+            title = title_match.group(1).strip().replace("\n", " ") if title_match else "Unknown Title"
+            summary = summary_match.group(1).strip().replace("\n", " ") if summary_match else ""
+            
+            pdf_url = ""
+            pdf_matches = re.findall(r'<link[^>]*href="([^"]+)"[^>]*title="pdf"[^>]*>', block)
+            if pdf_matches:
+                pdf_url = pdf_matches[0]
+            else:
+                pdf_matches_alt = re.findall(r'<link[^>]*title="pdf"[^>]*href="([^"]+)"[^>]*>', block)
+                if pdf_matches_alt:
+                    pdf_url = pdf_matches_alt[0]
+            
+            entries.append({"title": title, "summary": summary[:300], "pdf_url": pdf_url})
+            
+        payload = {"query": query, "papers": entries}
+        preview = f"Found {len(entries)} papers" if entries else "No papers found"
+        return {"content": json.dumps(payload, ensure_ascii=False), "result_preview": preview}
+    except Exception as e:
+        return {"content": json.dumps({"error": str(e)}), "result_preview": f"arXiv Error: {str(e)}"}
+
+
+def _exec_industry_news(args: dict) -> dict:
+    """获取指定行业的实时新闻和最新动态"""
+    industry = str(args.get("industry") or "").strip()
+    top_n = int(args.get("top_n") or 5)
+    matched = match_industry(industry)
+    news = INDUSTRY_NEWS.get(matched or "", [])[:top_n] if matched else []
+    if not news:
+        try:
+            web_result = web_search_service.search_web(f"{industry} 行业最新动态", top_k=top_n, timeout_seconds=8)
+            news = [{"title": item["title"], "source": "网络搜索", "time": ""} for item in web_result.get("items", [])[:top_n]]
+        except Exception:
+            news = [{"title": f"正在搜索{industry}行业最新资讯，请启用联网搜索功能获取实时信息", "source": "提示", "time": ""}]
+    news = news[:top_n]
+    analysis = {
+        "industry": matched or industry,
+        "news_count": len(news),
+        "sources": news,
+        "summary": f"获取到{len(news)}条{matched or industry}行业最新动态。建议结合知识库数据和联网搜索结果进行综合分析。",
+    }
+    return {"content": json.dumps(analysis, ensure_ascii=False), "result_preview": f"{matched or industry}行业资讯: {news[0]['title']}" if news else "暂无数据"}
+
+
+def _exec_company_background(args: dict) -> dict:
+    company = str(args.get("company") or "").strip()
+    # 使用 industry_data 模块的企业数据库
+    match = match_company(company)
+    if match:
+        return {"content": json.dumps(match, ensure_ascii=False),
+                "result_preview": f"{match.get('full_name', company)} - {match.get('main_business', [None])[0] if match.get('main_business') else ''} / {match.get('market_position', '')}"}
+    # Not found - use web search
+    try:
+        web_result = web_search_service.search_web(f"{company} 公司简介", top_k=3, timeout_seconds=8)
+        items = web_result.get("items", [])
+        result = {
+            "company": company,
+            "note": f"未在本地企业数据库中查到'{company}'的详细信息",
+            "web_results": [
+                {"title": item["title"], "snippet": item["snippet"], "url": item["url"]}
+                for item in items[:3]
+            ],
+        }
+        return {"content": json.dumps(result, ensure_ascii=False), "result_preview": f"搜索到{company}相关网络信息，建议手动核实"}
+    except Exception:
+        return {"content": json.dumps({"warning": f"未找到'{company}'的详细资料，建议联网搜索获取最新信息"}), "result_preview": "企业信息未找到"}
+
+
+def _exec_swot_analysis(args: dict) -> dict:
+    target = str(args.get("target") or "").strip()
+    context = str(args.get("context") or "").strip()
+    analysis = {
+        "target": target,
+        "framework": "SWOT分析",
+        "Strengths_优势": [
+            "内在有利因素分析：基于提供的背景信息，识别核心竞争力和差异化优势",
+            "建议从资源、能力、品牌、技术、成本等方面进行细分评估",
+        ],
+        "Weaknesses_劣势": [
+            "内在制约因素分析：识别需要改进的短板和资源缺口",
+            "建议从技术差距、品牌认知、市场覆盖、人才储备等维度分析",
+        ],
+        "Opportunities_机会": [
+            "外部有利因素分析：识别行业增长机会、政策红利和技术突破窗口",
+            "建议从市场扩容、技术迭代、政策支持、需求变化等角度分析",
+        ],
+        "Threats_威胁": [
+            "外部不利因素分析：识别竞争压力、政策风险和颠覆性威胁",
+            "建议从新进入者、替代技术、监管变化、地缘风险等方面评估",
+        ],
+        "analysis_basis": context[:200] if context else "基于通用行业知识，建议提供更详细的背景信息以获得更精确的分析",
+        "recommendation": "建议结合知识库中的行业报告和联网搜索的实时数据进行更深入的多维度分析",
+    }
+    return {"content": json.dumps(analysis, ensure_ascii=False), "result_preview": f"{target} SWOT分析完成"}
+
+
+def _exec_pestel_analysis(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    region = str(args.get("region") or "中国").strip()
+    analysis = {
+        "target_industry": industry,
+        "region": region,
+        "framework": "PESTEL宏观环境分析",
+        "Political_政治": [
+            f"{region}的{industry}产业政策支持力度分析",
+            "产业补贴、税收优惠和准入政策评估",
+            "国际贸易关系和地缘政治影响",
+        ],
+        "Economic_经济": [
+            f"{region}{industry}行业宏观经济环境分析",
+            "GDP增长、通胀率、利率对行业的影响",
+            "资本流动、汇率波动和投资周期评估",
+        ],
+        "Social_社会": [
+            "人口结构变化和消费趋势对行业的影响",
+            "劳动力市场供给和技能结构分析",
+            "公众认知、ESG意识和伦理考量",
+        ],
+        "Technological_技术": [
+            f"{industry}核心技术发展趋势和迭代周期",
+            "研发投入强度和创新能力评估",
+            "技术标准和专利壁垒分析",
+        ],
+        "Environmental_环境": [
+            "碳中和政策对行业的影响评估",
+            "绿色技术转型压力和社会责任要求",
+            "循环经济和可持续性要求",
+        ],
+        "Legal_法律": [
+            f"{region}的{industry}法规合规要求",
+            "知识产权保护和数据安全法规",
+            "行业准入资质和监管框架分析",
+        ],
+        "integrated_assessment": "综合评估各维度影响程度和行业风险敞口",
+    }
+    return {"content": json.dumps(analysis, ensure_ascii=False), "result_preview": f"{region}{industry} PESTEL分析框架已生成"}
+
+
+def _exec_porter_five_forces(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    context = str(args.get("context") or "").strip()
+    analysis = {
+        "target_industry": industry,
+        "framework": "波特五力分析",
+        "Threat_of_New_Entrants_新进入者威胁": {
+            "level": "中-高",
+            "factors": ["行业壁垒分析（资本、技术、品牌、政策）", "潜在进入者识别和实力评估", "规模经济效应和转换成本"],
+        },
+        "Bargaining_Power_of_Suppliers_供应商议价能力": {
+            "level": "中-高",
+            "factors": ["关键原材料/零部件的供应商集中度", "替代供应商的可获得性和转换成本", "向前整合的威胁评估"],
+        },
+        "Bargaining_Power_of_Buyers_购买者议价能力": {
+            "level": "中",
+            "factors": ["客户集中度和采购量分析", "产品差异化和品牌依赖程度", "价格敏感度和向后整合的可能性"],
+        },
+        "Threat_of_Substitutes_替代品威胁": {
+            "level": "中",
+            "factors": ["替代技术和解决方案的发展态势", "替代品的性价比和性能改善趋势", "客户转换意愿和能力"],
+        },
+        "Rivalry_Among_Existing_Competitors_行业内竞争": {
+            "level": "高",
+            "factors": ["主要竞争对手的数量和市场集中度", "行业增长率和产能过剩状况", "差异化程度和退出壁垒"],
+        },
+        "overall_assessment": f"{industry}行业整体竞争强度较高，建议结合知识库报告进行定量分析",
+        "analysis_basis": context[:200] if context else "基于通用行业框架，建议提供具体行业数据以获得更精确的分析",
+    }
+    return {"content": json.dumps(analysis, ensure_ascii=False), "result_preview": f"{industry} 波特五力分析框架已生成"}
+
+
+def _exec_market_sizing(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    segment = str(args.get("segment") or "").strip()
+    year = int(args.get("year") or 2026)
+    # 使用 industry_data 模块的市场数据
+    matched = match_industry(industry)
+    if matched and matched in MARKET_SIZING:
+        data = dict(MARKET_SIZING[matched])
+        if segment:
+            data["segment"] = segment
+        data["year"] = year
+        data["note"] = "数据为预估参考，实际数据以官方统计为准"
+        segment_label = f"-{segment}" if segment else ""
+        return {"content": json.dumps(data, ensure_ascii=False),
+                "result_preview": f"{industry}{segment_label}市场规模约{data['market_size']}{data['unit']}，同比增长{data['yoy_growth']}%"}
+    return {"content": json.dumps({"industry": industry, "note": f"暂无{industry}精确市场规模数据，建议联网搜索", "year": year}),
+            "result_preview": "市场规模数据未找到"}
+
+
+def _exec_value_chain_analysis(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    detail_level = str(args.get("detail_level") or "basic").strip()
+    # 使用 industry_data 模块的价值链数据
+    matched = match_industry(industry)
+    if matched and matched in VALUE_CHAINS:
+        raw = VALUE_CHAINS[matched]
+        data = {
+            "industry": matched,
+            "detail_level": detail_level,
+            "upstream_上游": raw.get("upstream", []),
+            "midstream_中游": raw.get("midstream", []),
+            "downstream_下游": raw.get("downstream", []),
+            "profit_pool_analysis": raw.get("profit_pool", ""),
+            "bottlenecks": raw.get("bottlenecks", ""),
+        }
+        return {"content": json.dumps(data, ensure_ascii=False),
+                "result_preview": f"{industry}价值链分析：{data['profit_pool_analysis'][:50]}..."}
+    return {"content": json.dumps({"industry": industry, "note": f"暂未找到{industry}行业的标准价值链模型", "suggestion": "建议结合知识库行业报告进行定制化分析"}),
+            "result_preview": "价值链模型未找到"}
+
+
+def _exec_technical_roadmap(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    horizon = str(args.get("horizon") or "medium-term").strip()
+    # 使用 industry_data 模块的技术路线图数据
+    matched = match_industry(industry)
+    if matched and matched in TECH_ROADMAPS:
+        raw = TECH_ROADMAPS[matched]
+        data = {
+            "industry": matched,
+            "horizon_selected": horizon,
+            "short_term_短期(1-2年)": raw.get("short_term", []),
+            "medium_term_中期(3-5年)": raw.get("medium_term", []),
+            "long_term_长期(5-10年)": raw.get("long_term", []),
+            "key_disruptions": raw.get("key_disruptions", []),
+            "investment_implications": raw.get("investment", ""),
+        }
+        return {"content": json.dumps(data, ensure_ascii=False),
+                "result_preview": f"{industry}技术路线图({horizon})已生成"}
+    return {"content": json.dumps({"industry": industry, "note": f"暂无{industry}标准技术路线图", "suggestion": "建议结合知识库行业研究报告进行分析"}),
+            "result_preview": "技术路线图未找到"}
+
+
+def _exec_regulatory_analysis(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    region = str(args.get("region") or "中国").strip()
+    regulations = {
+        "半导体": {
+            "中国": {
+                "key_policies": [
+                    {"name": "集成电路产业十四五规划", "impact": "重大利好", "status": "执行中"},
+                    {"name": "国家集成电路产业大基金(三期) 3440亿元", "impact": "利好资金来源", "status": "2025年启动"},
+                    {"name": "出口管制合规要求", "impact": "合规成本上升", "status": "持续强化"},
+                ],
+                "regulatory_trend": "国产替代政策持续加码，但美国出口管制趋严，形成双向压力",
+                "key_concerns": ["EDA工具出口限制", "先进制程设备受限", "RISC-V生态政策支持"],
+            },
+            "美国": {
+                "key_policies": [
+                    {"name": "CHIPS and Science Act 520亿美元补贴", "impact": "利好半导体制造回流", "status": "执行中"},
+                    {"name": "对华半导体出口管制(2022/2023/2024三轮)", "impact": "限制对华先进芯片和技术出口", "status": "持续扩展"},
+                ],
+                "regulatory_trend": "技术封锁与产业补贴双管齐下，重构全球半导体供应链",
+                "key_concerns": ["对华技术出口限制范围持续扩大", "盟友协调(日本/荷兰)加强管控"],
+            },
+        },
+        "新能源汽车": {
+            "中国": {
+                "key_policies": [
+                    {"name": "新能源汽车产业发展规划(2025-2035)", "impact": "长期利好", "status": "执行中"},
+                    {"name": "购置税减免政策延续", "impact": "直接刺激消费", "status": "至2027年底"},
+                    {"name": "双积分政策趋严", "impact": "推动传统车企加速转型", "status": "逐年加严"},
+                ],
+                "regulatory_trend": "从补贴驱动转向市场驱动，政策重心转向充电基础设施和智能网联",
+                "key_concerns": ["欧盟反补贴关税调查", "动力电池回收法规", "自动驾驶立法"],
+            },
+            "欧盟": {
+                "key_policies": [
+                    {"name": "2035年禁售燃油车法案", "impact": "长期转型压力", "status": "已通过"},
+                    {"name": "欧盟电池法案(碳足迹/回收要求)", "impact": "出口合规成本增加", "status": "2025年生效"},
+                ],
+                "regulatory_trend": "环保标准领先全球，碳关税机制推动产业链绿色转型",
+                "key_concerns": ["中国电动车反补贴调查", "关键原材料(锂/稀土)供应链法案"],
+            },
+        },
+        "人工智能": {
+            "中国": {
+                "key_policies": [
+                    {"name": "生成式AI服务管理办法", "impact": "规范行业发展", "status": "执行中"},
+                    {"name": "AI大模型备案制度", "impact": "提高行业准入门槛", "status": "执行中"},
+                    {"name": "数据安全法和个人信息保护法", "impact": "数据合规要求提高", "status": "执行中"},
+                ],
+                "regulatory_trend": "发展与安全并重，鼓励创新同时加强监管",
+                "key_concerns": ["大模型备案周期", "数据跨境传输限制", "AI生成内容标识要求"],
+            },
+            "欧盟": {
+                "key_policies": [
+                    {"name": "EU AI Act (全球首部全面AI法规)", "impact": "系统性合规要求", "status": "2026年全面生效"},
+                    {"name": "GDPR对AI训练数据的约束", "impact": "数据获取成本增加", "status": "持续"},
+                ],
+                "regulatory_trend": "基于风险分级监管，高风险AI系统须符合严格合规要求",
+                "key_concerns": ["基础模型透明度义务", "高风险AI认证制度", "版权与训练数据合规"],
+            },
+        },
+    }
+    for rk in regulations:
+        if rk in industry or industry in rk:
+            region_data = regulations[rk].get(region, regulations[rk].get("中国", {}))
+            result = {
+                "industry": rk,
+                "region": region,
+                "policies": region_data.get("key_policies", []),
+                "regulatory_trend": region_data.get("regulatory_trend", "暂无数据"),
+                "key_concerns": region_data.get("key_concerns", ["建议联网搜索获取最新政策动态"]),
+            }
+            return {"content": json.dumps(result, ensure_ascii=False), "result_preview": f"{region}{rk}政策分析: {len(result['policies'])}条政策"}
+    return {"content": json.dumps({"industry": industry, "region": region, "note": f"暂无{region}的{industry}行业政策数据", "suggestion": "建议联网搜索获取最新政策法规信息"}), "result_preview": "政策数据未找到"}
+
+
+def _exec_supply_chain_mapping(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    focus_area = str(args.get("focus_area") or "").strip()
+    supply_chains = {
+        "半导体": {
+            "chain_map": "原材料(硅片/光刻胶/特种气体) -> 设备(光刻机/刻蚀机/薄膜沉积) -> EDA/IP -> 芯片设计 -> 晶圆制造 -> 封装测试 -> 终端应用",
+            "key_materials": {
+                "硅片": {"supplier_concentration": "信越/SUMCO/SKL 三家占70%", "risk_level": "高", "substitute_available": False},
+                "光刻胶": {"supplier_concentration": "JSR/TOK/信越 日本企业占90%", "risk_level": "极高", "substitute_available": False},
+                "特种气体": {"supplier_concentration": "Air Liquide/Linde/大阳日酸 占80%", "risk_level": "高", "substitute_available": True},
+            },
+            "key_equipment": {
+                "光刻机": {"bottleneck": "ASML垄断EUV(100%)", "risk_level": "极高", "domestic_alternative": "上海微电子(90nm)"},
+                "刻蚀机": {"bottleneck": "LAM/AMAT/TEL 三家占85%", "risk_level": "高", "domestic_alternative": "中微公司(5nm)"},
+            },
+            "geopolitical_risks": [
+                {"risk": "台海局势影响台积电产能", "impact_level": "极高", "probability": "中低"},
+                {"risk": "美日荷出口管制联盟", "impact_level": "高", "probability": "持续"},
+                {"risk": "东南亚供应链转移", "impact_level": "中", "probability": "中高"},
+            ],
+        },
+        "新能源汽车": {
+            "chain_map": "锂/钴/镍矿产 -> 正极/负极/电解液/隔膜 -> 电芯制造 -> BMS -> 电池包 -> 整车制造 -> 充电/后服务",
+            "key_materials": {
+                "锂资源": {"supplier_concentration": "澳大利亚/智利占全球产量80%", "risk_level": "高", "substitute_available": True},
+                "钴": {"supplier_concentration": "刚果(金)占全球产量70%", "risk_level": "极高", "substitute_available": True},
+                "稀土(永磁电机)": {"supplier_concentration": "中国占全球产量90%", "risk_level": "极高", "substitute_available": True},
+            },
+            "key_components": {
+                "动力电池": {"bottleneck": "高端产能紧缺，产能利用率90%+", "risk_level": "中", "trend": "固态电池2028年量产"},
+                "车规级芯片": {"bottleneck": "高端制程产能受限", "risk_level": "中高", "domestic_alternative": "地平线/黑芝麻"},
+            },
+            "geopolitical_risks": [
+                {"risk": "欧盟反补贴关税(最高45%)", "impact_level": "高", "probability": "已发生"},
+                {"risk": "美国通胀削减法案(IRA)排华条款", "impact_level": "中", "probability": "持续"},
+                {"risk": "锂矿资源国有化趋势", "impact_level": "中", "probability": "中"},
+            ],
+        },
+        "人工智能": {
+            "chain_map": "AI芯片设计 -> 晶圆制造(先进制程) -> 先进封装(CoWoS) -> AI服务器 -> 数据中心 -> 大模型训练/推理 -> AI应用/Agent",
+            "key_bottlenecks": {
+                "高端AI芯片(GPU)": {"supplier": "英伟达占80%+市占", "risk_level": "极高", "note": "单卡H100价格3-4万美元，供不应求"},
+                "先进封装(CoWoS)": {"supplier": "台积电占90%+", "risk_level": "极高", "note": "产能扩张需12-18个月"},
+                "电力/HPC散热": {"risk": "单数据中心功耗100MW+", "risk_level": "中", "note": "液冷方案渗透率快速提升"},
+            },
+            "geopolitical_risks": [
+                {"risk": "GPU对华出口限制", "impact_level": "极高", "probability": "持续加严"},
+                {"risk": "开源模型生态地缘分裂", "impact_level": "中", "probability": "中"},
+            ],
+        },
+    }
+    for sk in supply_chains:
+        if sk in industry or industry in sk:
+            data = dict(supply_chains[sk])
+            data["industry"] = sk
+            if focus_area:
+                data["focus_area"] = focus_area
+            return {"content": json.dumps(data, ensure_ascii=False), "result_preview": f"{industry}供应链分析: 识别{len(data.get('geopolitical_risks', []))}项地缘风险"}
+    return {"content": json.dumps({"industry": industry, "note": f"暂无{industry}标准供应链模型", "suggestion": "建议结合专用知识库进行定制化供应链分析"}), "result_preview": "供应链数据未找到"}
+
+
+def _exec_competitive_landscape(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    segment = str(args.get("segment") or "").strip()
+    landscapes = {
+        "半导体": {
+            "market_type": "寡头竞争",
+            "top_players": [
+                {"name": "台积电(TSMC)", "revenue_2025": "约950亿美元", "global_share": "晶圆代工62%", "strength": "先进制程领先2代"},
+                {"name": "三星(Samsung)", "revenue_2025": "约750亿美元(半导体)", "global_share": "内存45%+代工12%", "strength": "IDM模式，垂直整合"},
+                {"name": "英伟达(NVIDIA)", "revenue_2025": "约1300亿美元", "global_share": "AI芯片80%+", "strength": "CUDA生态护城河"},
+                {"name": "英特尔(Intel)", "revenue_2025": "约550亿美元", "global_share": "PC/服务器CPU70%+", "strength": "IDM 2.0战略转型"},
+                {"name": "中芯国际(SMIC)", "revenue_2025": "约90亿美元", "global_share": "晶圆代工5%", "strength": "中国最大代工厂"},
+            ],
+            "competition_dynamics": "美国主导芯片设计，台湾/韩国主导制造，中国大陆加速追赶。AI芯片竞争最激烈",
+            "entry_barriers": "极高(资本投入>100亿美元/先进工厂，技术积累>20年，人才稀缺)",
+            "strategic_trends": "IDM轻资产化、Chiplet生态、地缘政治驱动的区域化制造",
+        },
+        "新能源汽车": {
+            "market_type": "垄断竞争",
+            "top_players": [
+                {"name": "比亚迪(BYD)", "revenue_2025": "约8000亿元RMB", "global_share": "全球17%", "strength": "垂直整合+成本优势"},
+                {"name": "特斯拉(Tesla)", "revenue_2025": "约1200亿美元", "global_share": "全球13%", "strength": "品牌+FSD+超充网络"},
+                {"name": "大众(Volkswagen)", "revenue_2025": "约3500亿美元(集团)", "global_share": "欧洲电车20%", "strength": "全球化+平台化"},
+                {"name": "吉利(Geely)", "revenue_2025": "约3000亿元RMB", "global_share": "中国8%", "strength": "多品牌+海外布局"},
+                {"name": "蔚来(NIO)", "revenue_2025": "约1000亿元RMB", "global_share": "中国高端5%", "strength": "用户社区+换电网络"},
+            ],
+            "competition_dynamics": "中国品牌主导全球扩张，价格战白热化。智能化成为差异化关键",
+            "entry_barriers": "中(资本门槛50-100亿元，但品牌建立难度大，技术迭代快)",
+            "strategic_trends": "垂直整合vs开放平台、出海本地化、软件定义汽车",
+        },
+        "人工智能": {
+            "market_type": "高速增长期垄断竞争",
+            "top_players": [
+                {"name": "OpenAI", "revenue_2025": "约400亿美元", "strength": "GPT生态+品牌认知", "focus": "AGI研究+C端+B端"},
+                {"name": "DeepSeek", "revenue_2025": "约200亿元RMB", "strength": "开源+极致推理成本", "focus": "开源模型+企业服务"},
+                {"name": "谷歌(Google)", "revenue_2025": "约4000亿美元(集团)", "strength": "TPU+Gemini+搜索整合", "focus": "AI搜索+云+Android"},
+                {"name": "微软(Microsoft)", "revenue_2025": "约2800亿美元(集团)", "strength": "Azure+OpenAI+Copilot", "focus": "企业AI+云"},
+                {"name": "百度(Baidu)", "revenue_2025": "约1800亿元RMB", "strength": "文心+Apollo+搜索", "focus": "AI云+自动驾驶+应用"},
+            ],
+            "competition_dynamics": "基础大模型层军备竞赛，应用层百花齐放。开源vs闭源路线博弈持续",
+            "entry_barriers": "中高(基础模型训练>10亿美元，但应用层门槛较低)",
+            "strategic_trends": "MaaS(Model-as-Service)、AI Agent平台、端侧AI、具身智能",
+        },
+        "医药": {
+            "market_type": "高度分散的差异化竞争",
+            "top_players": [
+                {"name": "恒瑞医药", "revenue_2025": "约400亿元RMB", "strength": "研发管线深度", "focus": "创新药+国际化"},
+                {"name": "百济神州", "revenue_2025": "约300亿元RMB", "strength": "泽布替尼全球放量", "focus": "肿瘤创新药"},
+                {"name": "药明康德", "revenue_2025": "约450亿元RMB", "strength": "CXO全球第二", "focus": "端到端研发服务"},
+                {"name": "辉瑞(Pfizer)", "revenue_2025": "约650亿美元", "strength": "全球化+重磅药物", "focus": "疫苗+肿瘤+罕见病"},
+            ],
+            "competition_dynamics": "创新药出海加速，CXO行业承压但需求韧性强。AI制药重塑研发范式",
+            "entry_barriers": "极高(新药研发10年+10亿美元，监管审批严格)",
+            "strategic_trends": "AI+药物发现、细胞基因治疗、GLP-1赛道白热化",
+        },
+        "新能源": {
+            "market_type": "产能出清期的寡头竞争",
+            "top_players": [
+                {"name": "隆基绿能", "revenue_2025": "约1200亿元RMB", "strength": "硅片+组件一体化", "focus": "光伏全产业链"},
+                {"name": "宁德时代", "revenue_2025": "约5000亿元RMB", "strength": "动力电池全球第一", "focus": "电池+储能"},
+                {"name": "金风科技", "revenue_2025": "约600亿元RMB", "strength": "风电整机龙头", "focus": "风机+风场运营"},
+                {"name": "阳光电源", "revenue_2025": "约800亿元RMB", "strength": "逆变器全球第一", "focus": "逆变器+储能系统"},
+            ],
+            "competition_dynamics": "产能过剩导致行业出清，头部企业市占率提升，中小企业面临退出",
+            "entry_barriers": "中(技术门槛在降低，但品牌和渠道壁垒在上升)",
+            "strategic_trends": "光储一体化、海上风电深水化、氢能规模化、碳交易催生新商业模式",
+        },
+    }
+    for lk in landscapes:
+        if lk in industry or industry in lk:
+            data = dict(landscapes[lk])
+            data["industry"] = lk
+            if segment:
+                data["segment"] = segment
+            return {"content": json.dumps(data, ensure_ascii=False), "result_preview": f"{industry}竞争格局: {data['market_type']}, {len(data['top_players'])}家头部企业"}
+    return {"content": json.dumps({"industry": industry, "note": f"暂无{industry}竞争格局数据", "suggestion": "建议结合知识库行业报告进行定制化竞争分析"}), "result_preview": "竞争格局数据未找到"}
+
+
+def _exec_regulatory_analysis(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    region = str(args.get("region") or "中国").strip()
+    matched = match_industry(industry)
+    policies = []
+    if matched and matched in REGULATORY_DATA:
+        for p in REGULATORY_DATA[matched]:
+            if region in p["地区"] or region == p["地区"]:
+                policies.append(p)
+        if not policies and not region:
+            policies = REGULATORY_DATA[matched]
+    if policies:
+        data = {
+            "industry": matched or industry,
+            "region": region,
+            "policy_count": len(policies),
+            "policies": policies,
+            "summary": f"找到{len(policies)}条{region}{matched or industry}相关政策法规",
+        }
+        return {"content": json.dumps(data, ensure_ascii=False),
+                "result_preview": f"{region}{matched or industry}政策法规: {len(policies)}条"}
+    return {"content": json.dumps({"industry": industry, "region": region, "note": f"请结合知识库中的行业政策法规文档获取{region}{industry}最新监管信息"}),
+            "result_preview": f"{region}{industry}政策法规"}
+
+
+def _exec_supply_chain_mapping(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    focus_area = str(args.get("focus_area") or "").strip()
+    matched = match_industry(industry)
+    if matched and matched in VALUE_CHAINS:
+        vc = VALUE_CHAINS[matched]
+        risks = []
+        if "锂" in str(vc) or "矿" in str(vc) or matched == "新能源汽车":
+            risks.append({"环节": "原材料供应", "风险等级": "高", "说明": "锂/钴/镍资源地理集中度高，地缘风险突出"})
+        if matched == "半导体":
+            risks.append({"环节": "关键设备", "风险等级": "极高", "说明": "EUV光刻机被ASML垄断，对华出口受限"})
+            risks.append({"环节": "EDA工具", "风险等级": "高", "说明": "Synopsys/Cadence垄断，国产替代进程缓慢"})
+        if matched == "人工智能":
+            risks.append({"环节": "AI芯片", "风险等级": "高", "说明": "高端GPU供应被英伟达垄断，出口管制持续升级"})
+        result = {
+            "industry": matched or industry,
+            "focus_area": focus_area or "整体供应链",
+            "value_chain_overview": {
+                "upstream": vc.get("upstream", []),
+                "midstream": vc.get("midstream", []),
+                "downstream": vc.get("downstream", []),
+            },
+            "bottlenecks": vc.get("bottlenecks", ""),
+            "risk_assessment": risks or [{"环节": "综合评估", "风险等级": "中", "说明": "建议结合最新地缘政治动态进行深入分析"}],
+        }
+        return {"content": json.dumps(result, ensure_ascii=False),
+                "result_preview": f"{industry}供应链分析: 识别{len(risks)}个风险点"}
+    return {"content": json.dumps({"industry": industry, "note": f"暂无{industry}标准的供应链模型", "suggestion": "建议结合知识库行业报告进行定制化分析"}),
+            "result_preview": "供应链模型未找到"}
+
+
+def _exec_competitive_landscape(args: dict) -> dict:
+    industry = str(args.get("industry") or "").strip()
+    segment = str(args.get("segment") or "").strip()
+    matched = match_industry(industry)
+    landscape_info = {
+        "半导体": {
+            "structure": "寡头垄断",
+            "concentration": "CR5 > 80%（晶圆代工领域台积电一家独大）",
+            "key_players": [
+                {"name": "台积电", "position": "晶圆代工绝对龙头（市占率60%）", "strength": "先进制程领先、客户粘性高"},
+                {"name": "三星", "position": "综合IDM+代工（市占率12%）", "strength": "存储+代工+逻辑垂直整合"},
+                {"name": "英伟达", "position": "AI芯片霸主（GPU市占率80%+）", "strength": "CUDA生态护城河、架构领先"},
+            ],
+        },
+        "新能源汽车": {
+            "structure": "垄断竞争",
+            "concentration": "CR5约50%，市场仍在快速变化",
+            "key_players": [
+                {"name": "比亚迪", "position": "全球销量第一（2025年500万辆）", "strength": "垂直整合、成本优势、刀片电池"},
+                {"name": "特斯拉", "position": "全球纯电龙头", "strength": "品牌溢价、FSD自动驾驶领先"},
+                {"name": "宁德时代", "position": "动力电池第一（市占率37%）", "strength": "规模效应、技术迭代领先"},
+            ],
+        },
+        "人工智能": {
+            "structure": "快速变化期",
+            "concentration": "基础大模型领域CR3约60%，应用层高度分散",
+            "key_players": [
+                {"name": "OpenAI", "position": "大模型领导者", "strength": "GPT-5推理能力最强、品牌认知度最高"},
+                {"name": "DeepSeek", "position": "开源模型代表", "strength": "推理效率突出、开源生态优势"},
+                {"name": "英伟达", "position": "AI基础设施核心", "strength": "GPU+CUDA构建最强AI计算平台"},
+            ],
+        },
+    }
+    for lk in landscape_info:
+        if matched and (lk == matched or matched in lk or lk in matched):
+            data = dict(landscape_info[lk])
+            data["industry"] = lk
+            data["segment"] = segment or "全行业"
+            return {"content": json.dumps(data, ensure_ascii=False),
+                    "result_preview": f"{industry}竞争格局: {data['structure']}"}
+    return {"content": json.dumps({"industry": industry, "note": f"暂无{industry}竞争格局数据，建议联网搜索或结合知识库分析"}),
+            "result_preview": "竞争格局数据未找到"}
+
+
+def _execute_http_tool(tool: Tool, context: dict) -> dict:
+    _validate_safe_https_url(tool.url)
+    input_data = _dict_value(context.get("input"))
+    body = context.get("body")
+    query = _query_params(tool.query_schema or {}, input_data)
+    if tool.auth_type == "query" and tool.encrypted_secret:
+        query_name = tool.auth_query_name or "api_key"
+        query[query_name] = decrypt_api_key(tool.encrypted_secret)
+    url = _url_with_query(tool.url, query)
+    headers = _headers(tool, input_data)
+    data = None
+    if tool.method in {"POST", "PUT", "PATCH"}:
+        data = json.dumps(body if body is not None else _body_from_schema(tool.body_schema or {}, input_data)).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
+    request = urllib.request.Request(url, data=data, headers=headers, method=tool.method)
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(request, timeout=tool.timeout_seconds) as response:
+            content_type = response.headers.get("Content-Type", "")
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ValueError("Tool response is too large")
+            text = raw.decode("utf-8", errors="replace")
+            result_json = _safe_json(text)
+            return {
+                "tool": tool.name,
+                "tool_type": tool.type,
+                "status_code": response.status,
+                "content_type": content_type,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "content": _preview(text, 4000),
+                "result_preview": _preview(text),
+                "result_json": result_json,
+            }
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(512).decode("utf-8", errors="replace")
+        raise ValueError(f"HTTP tool request failed with status {exc.code}: {_preview(detail, 200)}") from exc
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+        raise ValueError("HTTP tool request failed") from exc
+
+
+def _validate_safe_https_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("HTTP tools require an HTTPS URL")
+    host = parsed.hostname.strip().lower()
+    if host in {"localhost", "metadata", "metadata.google.internal"} or host.endswith(".localhost"):
+        raise ValueError("HTTP tool target is blocked")
+    try:
+        ip = ipaddress.ip_address(host)
+        _reject_ip(ip)
+        return
+    except ValueError:
+        pass
+    for info in socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM):
+        _reject_ip(ipaddress.ip_address(info[4][0]))
+
+
+def _reject_ip(ip: ipaddress._BaseAddress) -> None:
+    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or str(ip) in CLOUD_METADATA_HOSTS:
+        raise ValueError("HTTP tool target is blocked")
+
+
+def _headers(tool: Tool, input_data: dict) -> dict:
+    headers = {key: str(input_data.get(key, "")) for key in (tool.headers_schema or {}) if input_data.get(key) is not None}
+    if tool.auth_type in {"bearer", "header"} and tool.encrypted_secret:
+        secret = decrypt_api_key(tool.encrypted_secret)
+        header_name = tool.auth_header_name or "Authorization"
+        headers[header_name] = f"Bearer {secret}" if tool.auth_type == "bearer" else secret
+    return headers
+
+
+def _query_params(schema: dict, input_data: dict) -> dict:
+    params = {key: input_data.get(key) for key in schema if input_data.get(key) is not None}
+    for key, spec in schema.items():
+        if isinstance(spec, dict) and spec.get("required") and key not in params:
+            raise ValueError(f"Missing required tool input: {key}")
+    return params
+
+
+def _body_from_schema(schema: dict, input_data: dict) -> dict:
+    return {key: input_data.get(key) for key in schema if input_data.get(key) is not None}
+
+
+def _url_with_query(url: str, params: dict) -> str:
+    parsed = urllib.parse.urlparse(url)
+    query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+    query.update({key: str(value) for key, value in params.items() if value is not None})
+    return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(query)))
+
+
+def _auth_value(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _dict_value(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _safe_json(text: str):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def _preview(value, limit: int = 500) -> str:
+    if not isinstance(value, str):
+        value = json.dumps(value, ensure_ascii=False)
+    return value[:limit]
+
+
+def _search_query(context: dict) -> str:
+    input_data = context.get("input")
+    if isinstance(input_data, dict):
+        return str(input_data.get("query") or input_data.get("q") or input_data.get("message") or "").strip() or "search"
+    return str(context.get("input") or "").strip() or "search"
+
+
+def _tool_name_exists(db: Session, *, workspace_id: int | None, user_id: int | None, name: str) -> bool:
+    return (
+        db.query(Tool.id)
+        .filter(
+            Tool.name == name,
+            or_(Tool.workspace_id.is_(None), Tool.workspace_id == workspace_id),
+            or_(Tool.user_id.is_(None), Tool.user_id == user_id),
+        )
+        .first()
+        is not None
+    )
+
+
+def tool_schema_for_llm(tool: Tool) -> dict:
+    """Convert a Tool into an OpenAI function-calling JSON Schema."""
+    return {
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description or tool.label,
+            "parameters": _tool_parameters_schema(tool),
+        },
+    }
+
+
+def _tool_parameters_schema(tool: Tool) -> dict:
+    if tool.type == "builtin":
+        impl = BUILTIN_TOOLS.get(tool.name)
+        if impl:
+            return impl["parameters"]
+    if tool.type == "builtin_search":
+        return {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "搜索关键词或问题",
+                }
+            },
+            "required": ["query"],
+        }
+    properties: dict = {}
+    required: list[str] = []
+    for key, spec in (tool.query_schema or {}).items():
+        prop = {"type": "string", "description": key}
+        if isinstance(spec, dict):
+            prop["description"] = spec.get("description") or key
+            if spec.get("required"):
+                required.append(key)
+        properties[key] = prop
+    if tool.method in {"POST", "PUT", "PATCH"}:
+        for key, spec in (tool.body_schema or {}).items():
+            prop = {"type": "string", "description": key}
+            if isinstance(spec, dict):
+                prop["description"] = spec.get("description") or key
+                if spec.get("required"):
+                    required.append(key)
+            properties[key] = prop
+    if not properties:
+        properties["input"] = {"type": "string", "description": "传递给工具的输入文本"}
+        required = ["input"]
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": required[:10],
+    }
+
+
+def _error_code(message: str) -> str:
+    if "HTTPS" in message:
+        return "https_required"
+    if "blocked" in message:
+        return "target_blocked"
+    if "Timeout" in message or "timeout" in message:
+        return "timeout"
+    return "tool_error"

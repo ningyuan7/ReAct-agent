@@ -1,0 +1,55 @@
+name: CI — Test Suite
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11"]
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: lingshu_agent_test
+          POSTGRES_USER: lingshu
+          POSTGRES_PASSWORD: lingshu
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest-cov
+
+      - name: Run tests with coverage
+        env:
+          DATABASE_URL: postgresql+psycopg2://lingshu:lingshu@localhost:5432/lingshu_agent_test
+          JWT_SECRET: ci-test-secret-key-not-for-production
+          API_KEY_ENCRYPTION_KEY: ci-test-key-123456
+          LINGSHU_MOCK_LLM: "true"
+          LINGSHU_VECTOR_BACKEND: memory
+          LINGSHU_HEALTH_MODEL_PROBE_ENABLED: "false"
+        run: |
+          pytest tests/ -v --tb=short --cov=core --cov=api --cov-report=term-missing
